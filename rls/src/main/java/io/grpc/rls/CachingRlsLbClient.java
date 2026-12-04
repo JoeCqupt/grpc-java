@@ -50,6 +50,7 @@ import io.grpc.MetricRecorder.BatchCallback;
 import io.grpc.MetricRecorder.BatchRecorder;
 import io.grpc.MetricRecorder.Registration;
 import io.grpc.Status;
+import io.grpc.SynchronizationContext;
 import io.grpc.internal.BackoffPolicy;
 import io.grpc.internal.ExponentialBackoffPolicy;
 import io.grpc.lookup.v1.RouteLookupServiceGrpc;
@@ -121,18 +122,18 @@ final class CachingRlsLbClient {
   private final Ticker ticker;
   private final Throttler throttler;
 
-  private final LbPolicyConfiguration lbPolicyConfig;
   private final BackoffPolicy.Provider backoffProvider;
-  private final long maxAgeNanos;
-  private final long staleAgeNanos;
-  private final long callTimeoutNanos;
+  private final String serverHost;
+  @GuardedBy("lock")
+  private RouteLookupConfig routeLookupConfig;
+  @GuardedBy("lock")
+  private RlsRequestFactory requestFactory;
 
   private final RlsLbHelper helper;
+  private final SynchronizationContext syncContext;
   private final ManagedChannel rlsChannel;
   private final RouteLookupServiceStub rlsStub;
   private final RlsPicker rlsPicker;
-  private final SubchannelStateManager subchannelStateManager = new SubchannelStateManagerImpl();
-  private final ResolvedAddressFactory childLbResolvedAddressFactory;
   @GuardedBy("lock")
   private final RefCountedChildPolicyWrapperFactory refCountedChildPolicyWrapperFactory;
   private final ChannelLogger logger;
@@ -174,12 +175,11 @@ final class CachingRlsLbClient {
 
   private CachingRlsLbClient(Builder builder) {
     helper = new RlsLbHelper(checkNotNull(builder.helper, "helper"));
+    syncContext = helper.getSynchronizationContext();
     scheduledExecutorService = helper.getScheduledExecutorService();
-    lbPolicyConfig = checkNotNull(builder.lbPolicyConfig, "lbPolicyConfig");
+    LbPolicyConfiguration lbPolicyConfig = checkNotNull(builder.lbPolicyConfig, "lbPolicyConfig");
     RouteLookupConfig rlsConfig = lbPolicyConfig.getRouteLookupConfig();
-    maxAgeNanos = rlsConfig.maxAgeInNanos();
-    staleAgeNanos = rlsConfig.staleAgeInNanos();
-    callTimeoutNanos = rlsConfig.lookupServiceTimeoutInNanos();
+    routeLookupConfig = rlsConfig;
     ticker = checkNotNull(builder.ticker, "ticker");
     throttler = checkNotNull(builder.throttler, "throttler");
     linkedHashLruCache =
@@ -191,20 +191,20 @@ final class CachingRlsLbClient {
     periodicCleaner =
         scheduledExecutorService.scheduleAtFixedRate(this::periodicClean, 1, 1, TimeUnit.MINUTES);
     logger = helper.getChannelLogger();
-    String serverHost = null;
+    String host = null;
     try {
-      serverHost = new URI(null, helper.getAuthority(), null, null, null).getHost();
+      host = new URI(null, helper.getAuthority(), null, null, null).getHost();
     } catch (URISyntaxException ignore) {
       // handled by the following null check
     }
-    if (serverHost == null) {
+    if (host == null) {
       logger.log(
           ChannelLogLevel.DEBUG, "Can not get hostname from authority: {0}", helper.getAuthority());
-      serverHost = helper.getAuthority();
+      host = helper.getAuthority();
     }
-    RlsRequestFactory requestFactory = new RlsRequestFactory(
-        lbPolicyConfig.getRouteLookupConfig(), serverHost);
-    rlsPicker = new RlsPicker(requestFactory, rlsConfig.lookupService());
+    serverHost = host;
+    requestFactory = new RlsRequestFactory(rlsConfig, serverHost);
+    rlsPicker = new RlsPicker(rlsConfig.lookupService());
     // It is safe to use helper.getUnsafeChannelCredentials() because the client authenticates the
     // RLS server using the same authority as the backends, even though the RLS server’s addresses
     // will be looked up differently than the backends; overrideAuthority(helper.getAuthority()) is
@@ -246,6 +246,7 @@ final class CachingRlsLbClient {
               helper.triggerPendingRpcProcessing();
             }
           }
+          syncContext.drain();
         }
         rlsChannel.notifyWhenStateChanged(currentState, this);
       }
@@ -253,11 +254,11 @@ final class CachingRlsLbClient {
     rlsChannel.notifyWhenStateChanged(
         ConnectivityState.IDLE, rlsServerConnectivityStateChangeHandler);
     rlsStub = RouteLookupServiceGrpc.newStub(rlsChannel);
-    childLbResolvedAddressFactory =
+    ResolvedAddressFactory childLbResolvedAddressFactory =
         checkNotNull(builder.resolvedAddressFactory, "resolvedAddressFactory");
     backoffProvider = builder.backoffProvider;
     ChildLoadBalancerHelperProvider childLbHelperProvider =
-        new ChildLoadBalancerHelperProvider(helper, subchannelStateManager, rlsPicker);
+        new ChildLoadBalancerHelperProvider(helper, new SubchannelStateManagerImpl(), rlsPicker);
     refCountedChildPolicyWrapperFactory =
         new RefCountedChildPolicyWrapperFactory(
             lbPolicyConfig.getLoadBalancingPolicy(), childLbResolvedAddressFactory,
@@ -293,42 +294,54 @@ final class CachingRlsLbClient {
   }
 
   void init() {
+    syncContext.drain();
     synchronized (lock) {
       refCountedChildPolicyWrapperFactory.init();
     }
   }
 
-  Status acceptResolvedAddressFactory(
-      ResolvedAddressFactory childLbResolvedAddressFactory, @Nullable String defaultTarget) {
-    synchronized (lock) {
-      Status status = refCountedChildPolicyWrapperFactory.acceptResolvedAddressFactory(
-          childLbResolvedAddressFactory);
-      String newTarget = Strings.emptyToNull(defaultTarget);
-      ChildPolicyWrapper previous = fallbackChildPolicyWrapper;
-      if (!Objects.equals(newTarget, previous == null ? null : previous.getTarget())) {
-        fallbackChildPolicyWrapper = newTarget == null ? null
-            : refCountedChildPolicyWrapperFactory.createOrGet(newTarget);
-        if (previous != null) {
-          boolean retired = refCountedChildPolicyWrapperFactory.release(previous);
-          if (retired || newTarget == null) {
-            // Reprocess picks after any queued shutdown of the old fallback child.
-            helper.getSynchronizationContext().execute(
-                () -> refreshFallbackState(retired ? previous.getTarget() : null));
-          }
+  Status acceptResolvedAddresses(
+      ResolvedAddressFactory childAddresses, LbPolicyConfiguration policyConfig) {
+    helper.beginUpdate();
+    boolean repick = false;
+    try {
+      synchronized (lock) {
+        RouteLookupConfig oldConfig = routeLookupConfig;
+        RouteLookupConfig newConfig = policyConfig.getRouteLookupConfig();
+        routeLookupConfig = newConfig;
+        if (!newConfig.grpcKeybuilders().equals(oldConfig.grpcKeybuilders())) {
+          requestFactory = new RlsRequestFactory(newConfig, serverHost);
+          repick = true;
         }
+        // Acquire the new fallback before resizing can evict the cache entry that owns it.
+        repick |= updateDefaultTarget(Strings.emptyToNull(newConfig.defaultTarget()));
+        if (newConfig.cacheSizeBytes() != oldConfig.cacheSizeBytes()) {
+          linkedHashLruCache.resize(newConfig.cacheSizeBytes());
+          repick = true;
+        }
+        return refCountedChildPolicyWrapperFactory.acceptResolvedAddressFactory(
+            childAddresses, policyConfig.getLoadBalancingPolicy());
       }
-      return status;
+    } finally {
+      helper.endUpdate(repick);
+      syncContext.drain();
     }
   }
 
-  private void refreshFallbackState(@Nullable String retiredTarget) {
-    if (rlsChannel.isShutdown()) {
-      return;
+  /** Updates the fallback and returns whether pending picks need an explicit refresh. */
+  @GuardedBy("lock")
+  private boolean updateDefaultTarget(@Nullable String target) {
+    ChildPolicyWrapper previous = fallbackChildPolicyWrapper;
+    if (Objects.equals(target, previous == null ? null : previous.getTarget())) {
+      return false;
     }
-    if (retiredTarget != null) {
-      subchannelStateManager.updateState(retiredTarget, ConnectivityState.SHUTDOWN);
+    fallbackChildPolicyWrapper = target == null ? null
+        : refCountedChildPolicyWrapperFactory.createOrGet(target);
+    if (previous != null) {
+      refCountedChildPolicyWrapperFactory.release(previous);
     }
-    helper.updateBalancingState(subchannelStateManager.getAggregatedState(), rlsPicker);
+    // Creating or reusing a fallback child will publish its picker in the sync context.
+    return target == null;
   }
 
   /**
@@ -348,6 +361,7 @@ final class CachingRlsLbClient {
     synchronized (lock) {
       linkedHashLruCache.cleanupExpiredEntries();
     }
+    syncContext.drain();
   }
 
   /** Populates async cache entry for new request. */
@@ -370,7 +384,7 @@ final class CachingRlsLbClient {
             routeLookupRequestKey.keyMap(), routeLookupReason, staleHeaderData));
     logger.log(ChannelLogLevel.DEBUG,
         "[RLS Entry {0}] Starting RouteLookup: {1}", routeLookupRequestKey, routeLookupRequest);
-    rlsStub.withDeadlineAfter(callTimeoutNanos, TimeUnit.NANOSECONDS)
+    rlsStub.withDeadlineAfter(routeLookupConfig.lookupServiceTimeoutInNanos(), TimeUnit.NANOSECONDS)
         .routeLookup(
             routeLookupRequest,
             new StreamObserver<io.grpc.lookup.v1.RouteLookupResponse>() {
@@ -436,6 +450,7 @@ final class CachingRlsLbClient {
   void close() {
     logger.log(ChannelLogLevel.DEBUG, "CachingRlsLbClient closed");
     synchronized (lock) {
+      helper.closed = true;
       periodicCleaner.cancel(false);
       // all childPolicyWrapper will be returned via AutoCleaningEvictionListener
       linkedHashLruCache.close();
@@ -448,6 +463,7 @@ final class CachingRlsLbClient {
       }
       gaugeRegistration.close();
     }
+    syncContext.drain();
   }
 
   void requestConnection() {
@@ -486,6 +502,11 @@ final class CachingRlsLbClient {
         // Cache updated. updateBalancingState() to reattempt picks
         helper.triggerPendingRpcProcessing();
       }
+    }
+    // If this listener runs inline under the cache lock, the channel will drain the queued work
+    // after the pick returns.
+    if (!Thread.holdsLock(lock)) {
+      syncContext.drain();
     }
   }
 
@@ -533,6 +554,7 @@ final class CachingRlsLbClient {
       // Cache updated. updateBalancingState() to reattempt picks
       helper.triggerPendingRpcProcessing();
     }
+    syncContext.drain();
   }
 
   private static final class RlsLbHelper extends ForwardingLoadBalancerHelper {
@@ -540,6 +562,9 @@ final class CachingRlsLbClient {
     final Helper helper;
     private ConnectivityState state;
     private SubchannelPicker picker;
+    private boolean updating;
+    private boolean pickerUpdated;
+    private volatile boolean closed;
 
     RlsLbHelper(Helper helper) {
       this.helper = helper;
@@ -554,13 +579,34 @@ final class CachingRlsLbClient {
     public void updateBalancingState(ConnectivityState newState, SubchannelPicker newPicker) {
       state = newState;
       picker = newPicker;
-      super.updateBalancingState(newState, newPicker);
+      if (updating) {
+        pickerUpdated = true;
+      } else {
+        publishPicker();
+      }
+    }
+
+    void beginUpdate() {
+      updating = true;
+    }
+
+    void endUpdate(boolean repick) {
+      updating = false;
+      if (pickerUpdated || repick) {
+        pickerUpdated = false;
+        publishPicker();
+      }
+    }
+
+    private void publishPicker() {
+      if (!closed) {
+        super.updateBalancingState(state, picker);
+      }
     }
 
     void triggerPendingRpcProcessing() {
       checkState(state != null, "updateBalancingState hasn't yet been called");
-      helper.getSynchronizationContext().execute(
-          () -> super.updateBalancingState(state, picker));
+      helper.getSynchronizationContext().executeLater(this::publishPicker);
     }
   }
 
@@ -724,8 +770,8 @@ final class CachingRlsLbClient {
               .createOrGet(response.targets());
       long now = ticker.read();
       minEvictionTime = now + MIN_EVICTION_TIME_DELTA_NANOS;
-      expireTime = now + maxAgeNanos;
-      staleTime = now + staleAgeNanos;
+      expireTime = now + routeLookupConfig.maxAgeInNanos();
+      staleTime = now + routeLookupConfig.staleAgeInNanos();
     }
 
     /**
@@ -1034,11 +1080,9 @@ final class CachingRlsLbClient {
 
   final class RlsPicker extends SubchannelPicker {
 
-    private final RlsRequestFactory requestFactory;
     private final String lookupService;
 
-    RlsPicker(RlsRequestFactory requestFactory, String lookupService) {
-      this.requestFactory = checkNotNull(requestFactory, "requestFactory");
+    RlsPicker(String lookupService) {
       this.lookupService = checkNotNull(lookupService, "rlsConfig");
     }
 
@@ -1046,9 +1090,13 @@ final class CachingRlsLbClient {
     public PickResult pickSubchannel(PickSubchannelArgs args) {
       String serviceName = args.getMethodDescriptor().getServiceName();
       String methodName = args.getMethodDescriptor().getBareMethodName();
-      RlsProtoData.RouteLookupRequestKey lookupRequestKey =
-          requestFactory.create(serviceName, methodName, args.getHeaders());
-      final CachedRouteLookupResponse response = CachingRlsLbClient.this.get(lookupRequestKey);
+      final CachedRouteLookupResponse response;
+      synchronized (lock) {
+        RouteLookupRequestKey lookupRequestKey =
+            requestFactory.create(serviceName, methodName, args.getHeaders());
+        response = CachingRlsLbClient.this.get(lookupRequestKey);
+      }
+      syncContext.drain();
 
       if (response.getHeaderData() != null && !response.getHeaderData().isEmpty()) {
         Metadata headers = args.getHeaders();
@@ -1087,8 +1135,7 @@ final class CachingRlsLbClient {
             Arrays.asList(helper.getChannelTarget(), lookupService),
             Arrays.asList(determineCustomLabel(args)));
         return PickResult.withError(
-            convertRlsServerStatus(response.getStatus(),
-                lbPolicyConfig.getRouteLookupConfig().lookupService()));
+            convertRlsServerStatus(response.getStatus(), lookupService));
       } else {
         // RLS control-plane query is pending.
         return PickResult.withNoResult(
@@ -1136,7 +1183,7 @@ final class CachingRlsLbClient {
     @Override
     public String toString() {
       return MoreObjects.toStringHelper(this)
-          .add("target", lbPolicyConfig.getRouteLookupConfig().lookupService())
+          .add("target", lookupService)
           .toString();
     }
   }

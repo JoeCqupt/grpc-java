@@ -43,6 +43,7 @@ import io.grpc.CallOptions;
 import io.grpc.ChannelCredentials;
 import io.grpc.ChannelLogger;
 import io.grpc.ConnectivityState;
+import io.grpc.Context;
 import io.grpc.EquivalentAddressGroup;
 import io.grpc.ForwardingChannelBuilder2;
 import io.grpc.LoadBalancer;
@@ -87,6 +88,7 @@ import io.grpc.rls.RlsProtoData.GrpcKeyBuilder.Name;
 import io.grpc.rls.RlsProtoData.NameMatcher;
 import io.grpc.rls.RlsProtoData.RouteLookupConfig;
 import io.grpc.rls.RlsProtoData.RouteLookupRequest;
+import io.grpc.rls.RlsProtoData.RouteLookupRequestKey;
 import io.grpc.rls.RlsProtoData.RouteLookupResponse;
 import io.grpc.stub.StreamObserver;
 import io.grpc.testing.GrpcCleanupRule;
@@ -126,7 +128,7 @@ import org.mockito.junit.MockitoRule;
 @RunWith(JUnit4.class)
 public class CachingRlsLbClientTest {
 
-  private static final RouteLookupConfig ROUTE_LOOKUP_CONFIG = getRouteLookupConfig();
+  private static final RouteLookupConfig ROUTE_LOOKUP_CONFIG = routeLookupConfigBuilder().build();
   private static final int SERVER_LATENCY_MILLIS = 10;
   private static final String DEFAULT_TARGET = "fallback.cloudbigtable.googleapis.com";
 
@@ -1126,7 +1128,97 @@ public class CachingRlsLbClientTest {
     verify(mockGaugeRegistration).close();
   }
 
-  private static RouteLookupConfig getRouteLookupConfig() {
+  @Test
+  public void configUpdate_usesNewDeadlineForSubsequentLookups() throws Exception {
+    setUpRlsLbClient();
+    getInSyncContext(RouteLookupRequestKey.create(ImmutableMap.of("route", "old")));
+    assertThat(rlsServerImpl.lookupTimeoutSeconds).isAtMost(10);
+
+    updateRouteLookupConfig(routeLookupConfigBuilder()
+        .lookupServiceTimeoutInNanos(TimeUnit.SECONDS.toNanos(30)).build());
+    getInSyncContext(RouteLookupRequestKey.create(ImmutableMap.of("route", "new")));
+    assertThat(rlsServerImpl.lookupTimeoutSeconds).isGreaterThan(10);
+    assertThat(rlsServerImpl.lookupTimeoutSeconds).isAtMost(30);
+    verify(helper).createResolvingOobChannelBuilder(eq("service1"), any(ChannelCredentials.class));
+  }
+
+  @Test
+  public void configUpdate_resizesCacheAndReusesCachedChildAsFallback() throws Exception {
+    setUpRlsLbClient();
+    RouteLookupRequestKey key = RouteLookupRequestKey.create(ImmutableMap.of("route", "old"));
+    rlsServerImpl.setLookupTable(ImmutableMap.of(key,
+        RouteLookupResponse.create(ImmutableList.of("backend"), "")));
+    assertThat(getInSyncContext(key).isPending()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    fakeClock.forwardTime(6, TimeUnit.SECONDS);
+    assertThat(getInSyncContext(key).hasData()).isTrue();
+    Set<LoadBalancer> existingChildren = new HashSet<>(lbProvider.loadBalancers);
+
+    updateRouteLookupConfig(routeLookupConfigBuilder().cacheSizeBytes(1)
+        .defaultTarget("backend").build());
+
+    verify(evictionListener).onEviction(eq(key), any(), eq(EvictionType.SIZE));
+    assertThat(lbProvider.loadBalancers).hasSize(1);
+    assertThat(existingChildren).containsAtLeastElementsIn(lbProvider.loadBalancers);
+    assertThat(getInSyncContext(key).isPending()).isTrue();
+  }
+
+  @Test
+  public void configUpdate_usesNewAgesForNewEntries() throws Exception {
+    setUpRlsLbClient();
+    RouteLookupRequestKey existing =
+        RouteLookupRequestKey.create(ImmutableMap.of("route", "existing"));
+    RouteLookupRequestKey newEntry = RouteLookupRequestKey.create(ImmutableMap.of("route", "new"));
+    RouteLookupRequestKey refreshed =
+        RouteLookupRequestKey.create(ImmutableMap.of("route", "refreshed"));
+    RouteLookupResponse response = RouteLookupResponse.create(ImmutableList.of("backend"), "");
+    rlsServerImpl.setLookupTable(ImmutableMap.of(existing, response, newEntry, response,
+        refreshed, response));
+    assertThat(getInSyncContext(existing).isPending()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+
+    updateRouteLookupConfig(routeLookupConfigBuilder()
+        .maxAgeInNanos(TimeUnit.MILLISECONDS.toNanos(100))
+        .staleAgeInNanos(TimeUnit.MILLISECONDS.toNanos(50)).build());
+    assertThat(getInSyncContext(newEntry).isPending()).isTrue();
+    assertThat(getInSyncContext(refreshed).isPending()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    fakeClock.forwardTime(50, TimeUnit.MILLISECONDS);
+    assertThat(getInSyncContext(refreshed).hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.routeLookupReason)
+        .isEqualTo(io.grpc.lookup.v1.RouteLookupRequest.Reason.REASON_STALE);
+
+    fakeClock.forwardTime(40, TimeUnit.MILLISECONDS);
+    assertThat(getInSyncContext(newEntry).isPending()).isTrue();
+    assertThat(getInSyncContext(existing).hasData()).isTrue();
+  }
+
+  @Test
+  public void configUpdate_changesKeyBuiltByExistingPicker() {
+    setUpRlsLbClient();
+    ArgumentCaptor<SubchannelPicker> picker = ArgumentCaptor.forClass(SubchannelPicker.class);
+    verify(helper).updateBalancingState(eq(ConnectivityState.CONNECTING), picker.capture());
+    rlsServerImpl.setLookupTable(ImmutableMap.of(
+        RouteLookupRequestKey.create(ImmutableMap.of("route", "new")),
+        RouteLookupResponse.create(ImmutableList.of("backend"), "")));
+
+    updateRouteLookupConfig(routeLookupConfigBuilder().grpcKeybuilders(ImmutableList.of(
+        GrpcKeyBuilder.create(ImmutableList.of(Name.create("service1", "create")),
+            ImmutableList.of(), ExtraKeys.DEFAULT, ImmutableMap.of("route", "new")))).build());
+
+    assertThat(getPickResultForCreate(picker, new Metadata()).getSubchannel()).isNull();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(getPickResultForCreate(picker, new Metadata()).getSubchannel().toString())
+        .isEqualTo("backend");
+  }
+
+  private void updateRouteLookupConfig(RouteLookupConfig config) {
+    syncContext.execute(() -> assertThat(rlsLbClient.acceptResolvedAddresses(resolvedAddressFactory,
+        new LbPolicyConfiguration(config, null, childLbPolicy)).isOk()).isTrue());
+  }
+
+  private static RouteLookupConfig.Builder routeLookupConfigBuilder() {
     return RouteLookupConfig.builder()
         .grpcKeybuilders(ImmutableList.of(
             GrpcKeyBuilder.create(
@@ -1141,8 +1233,7 @@ public class CachingRlsLbClientTest {
         .maxAgeInNanos(TimeUnit.SECONDS.toNanos(300))
         .staleAgeInNanos(TimeUnit.SECONDS.toNanos(240))
         .cacheSizeBytes(1000)
-        .defaultTarget(DEFAULT_TARGET)
-        .build();
+        .defaultTarget(DEFAULT_TARGET);
   }
 
   private static BackoffPolicy createBackoffPolicy(final long delay, final TimeUnit unit) {
@@ -1275,6 +1366,7 @@ public class CachingRlsLbClientTest {
         ImmutableMap.of();
     io.grpc.lookup.v1.RouteLookupRequest.Reason routeLookupReason;
     String routeLookupStaleHeaderData;
+    long lookupTimeoutSeconds;
 
     public StaticFixedDelayRlsServerImpl(
         long responseDelayNano, ScheduledExecutorService scheduledExecutorService) {
@@ -1292,6 +1384,7 @@ public class CachingRlsLbClientTest {
     @Override
     public void routeLookup(final io.grpc.lookup.v1.RouteLookupRequest request,
         final StreamObserver<io.grpc.lookup.v1.RouteLookupResponse> responseObserver) {
+      lookupTimeoutSeconds = Context.current().getDeadline().timeRemaining(TimeUnit.SECONDS);
       ScheduledFuture<?> unused =
           scheduledExecutorService.schedule(
               new Runnable() {

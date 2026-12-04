@@ -61,6 +61,14 @@ final class ChildLoadBalancerHelper extends ForwardingLoadBalancerHelper {
   public void updateBalancingState(
       @Nonnull ConnectivityState newState,
       @Nonnull SubchannelPicker unused) {
+    reportState(newState);
+  }
+
+  void removeState() {
+    reportState(ConnectivityState.SHUTDOWN);
+  }
+
+  private void reportState(ConnectivityState newState) {
     subchannelStateManager.updateState(target, newState);
     super.updateBalancingState(subchannelStateManager.getAggregatedState(), picker);
   }

@@ -19,6 +19,7 @@ package io.grpc.rls;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -27,6 +28,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.grpc.Attributes;
 import io.grpc.ChannelLogger;
 import io.grpc.ConnectivityState;
 import io.grpc.EquivalentAddressGroup;
@@ -51,6 +53,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 
 @RunWith(JUnit4.class)
@@ -70,15 +73,15 @@ public class LbPolicyConfigurationTest {
         public ResolvedAddresses create(Object childLbConfig) {
           return ResolvedAddresses.newBuilder()
               .setAddresses(ImmutableList.<EquivalentAddressGroup>of())
+              .setLoadBalancingPolicyConfig(childLbConfig)
               .build();
         }
       };
+  private final ChildLoadBalancingPolicy childPolicy = new ChildLoadBalancingPolicy(
+      "targetFieldName", ImmutableMap.<String, Object>of("foo", "bar"), lbProvider);
   private final RefCountedChildPolicyWrapperFactory factory =
       new RefCountedChildPolicyWrapperFactory(
-          new ChildLoadBalancingPolicy(
-              "targetFieldName",
-              ImmutableMap.<String, Object>of("foo", "bar"),
-              lbProvider),
+          childPolicy,
           resolvedAddressFactory,
           new ChildLoadBalancerHelperProvider(helper, subchannelStateManager, picker));
 
@@ -120,7 +123,53 @@ public class LbPolicyConfigurationTest {
   public void childPolicyWrapper_addressesRejected() {
     when(lb.acceptResolvedAddresses(any(ResolvedAddresses.class))).thenReturn(Status.UNAVAILABLE);
     factory.createOrGet("target");
+    syncContext.drain();
     verify(helper).refreshNameResolution();
+  }
+
+  @Test
+  public void configUpdate_updatesAndSwitchesLiveChild() {
+    ChildPolicyWrapper child = factory.createOrGet("target");
+    syncContext.drain();
+    when(lbProvider.parseLoadBalancingPolicyConfig(ImmutableMap.of("newField", "target")))
+        .thenReturn(ConfigOrError.fromConfig("updated config"));
+    ChildLoadBalancingPolicy updatedPolicy =
+        new ChildLoadBalancingPolicy("newField", ImmutableMap.of(), lbProvider);
+    syncContext.execute(() -> factory.acceptResolvedAddressFactory(resolvedAddressFactory,
+        updatedPolicy));
+    verify(lb).acceptResolvedAddresses(argThat(
+        addresses -> "updated config".equals(addresses.getLoadBalancingPolicyConfig())));
+
+    LoadBalancerProvider newProvider = mock(LoadBalancerProvider.class);
+    LoadBalancer newLb = mock(LoadBalancer.class);
+    when(newProvider.newLoadBalancer(any())).thenReturn(newLb);
+    when(newProvider.parseLoadBalancingPolicyConfig(ImmutableMap.of("newField", "target")))
+        .thenReturn(ConfigOrError.fromConfig("new policy config"));
+    when(newLb.acceptResolvedAddresses(any())).thenReturn(Status.OK);
+    ChildLoadBalancingPolicy newPolicy =
+        new ChildLoadBalancingPolicy("newField", ImmutableMap.of(), newProvider);
+    syncContext.execute(() -> factory.acceptResolvedAddressFactory(resolvedAddressFactory,
+        newPolicy));
+
+    assertThat(factory.createOrGet("target")).isSameInstanceAs(child);
+    verify(lb).shutdown();
+    verify(newLb).acceptResolvedAddresses(argThat(
+        addresses -> "new policy config".equals(addresses.getLoadBalancingPolicyConfig())));
+  }
+
+  @Test
+  public void queuedChildStartUsesLatestAddresses() {
+    Attributes updated = Attributes.newBuilder().set(Attributes.Key.create("version"), "new")
+        .build();
+    ResolvedAddressFactory updatedAddresses = config -> resolvedAddressFactory.create(config)
+        .toBuilder().setAttributes(updated).build();
+
+    syncContext.executeLater(() -> factory.createOrGet("target"));
+    syncContext.execute(() -> factory.acceptResolvedAddressFactory(updatedAddresses, childPolicy));
+
+    ArgumentCaptor<ResolvedAddresses> addresses = ArgumentCaptor.forClass(ResolvedAddresses.class);
+    verify(lb).acceptResolvedAddresses(addresses.capture());
+    assertThat(addresses.getValue().getAttributes()).isEqualTo(updated);
   }
 
   @Test
@@ -173,6 +222,7 @@ public class LbPolicyConfigurationTest {
   @Test
   public void updateBalancingState_triggersListener() {
     ChildPolicyWrapper childPolicyWrapper = factory.createOrGet("foo.google.com");
+    syncContext.drain();
     ChildPolicyReportingHelper childPolicyReportingHelper = childPolicyWrapper.getHelper();
     SubchannelPicker childPicker = mock(SubchannelPicker.class);
 
@@ -193,11 +243,12 @@ public class LbPolicyConfigurationTest {
         // list of children. In practice, this can be caused by CDS is_dynamic=true starting a watch
         // when XdsClient already has the cluster cached (e.g., from another channel).
         syncContext.execute(() ->
-            factory.acceptResolvedAddressFactory(resolvedAddressFactory));
+            factory.acceptResolvedAddressFactory(resolvedAddressFactory, childPolicy));
       }
       return Status.OK;
     });
     ChildPolicyWrapper unused = factory.createOrGet("foo.google.com");
+    syncContext.drain();
     verify(lb, times(2)).acceptResolvedAddresses(any(ResolvedAddresses.class));
   }
 }

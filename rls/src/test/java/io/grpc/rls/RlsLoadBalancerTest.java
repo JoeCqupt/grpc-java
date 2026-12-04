@@ -521,6 +521,31 @@ public class RlsLoadBalancerTest {
   }
 
   @Test
+  public void defaultTargetChange_keepsSharedChildUntilCacheExpires() throws Exception {
+    defaultTarget = "wilderness"; // Also the RLS response target for Search.
+    ResolvedAddresses initialAddresses = resolvedAddresses();
+    syncContext.execute(() -> rlsLb.acceptResolvedAddresses(initialAddresses));
+    verify(helper, atLeast(1)).updateBalancingState(any(), pickerCaptor.capture());
+    SubchannelPicker picker = pickerCaptor.getValue();
+    FakeSubchannel oldFallback = subchannels.getLast();
+    oldFallback.updateState(ConnectivityStateInfo.forNonError(ConnectivityState.READY));
+    picker.pickSubchannel(searchSubchannelArgs); // Start the lookup and cache wilderness.
+    assertThat(picker.pickSubchannel(searchSubchannelArgs).getSubchannel())
+        .isSameInstanceAs(oldFallback);
+
+    defaultTarget = "newDefaultTarget";
+    ResolvedAddresses updatedAddresses = resolvedAddresses();
+    syncContext.execute(() -> rlsLb.acceptResolvedAddresses(updatedAddresses));
+    assertThat(picker.pickSubchannel(searchSubchannelArgs).getSubchannel())
+        .isSameInstanceAs(oldFallback);
+
+    fakeClock.forwardTime(300, TimeUnit.SECONDS);
+    ArgumentCaptor<ConnectivityState> states = ArgumentCaptor.forClass(ConnectivityState.class);
+    verify(helper, atLeast(1)).updateBalancingState(states.capture(), any());
+    assertThat(states.getValue()).isEqualTo(ConnectivityState.CONNECTING);
+  }
+
+  @Test
   public void lb_working_withoutDefaultTarget() throws Exception {
     defaultTarget = "";
     deliverResolvedAddresses();

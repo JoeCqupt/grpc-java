@@ -56,6 +56,7 @@ final class RlsLoadBalancer extends LoadBalancer {
         resolvedAddresses.getAddresses(), resolvedAddresses.getAttributes());
     if (!lbPolicyConfiguration.equals(this.lbPolicyConfiguration)) {
       logger.log(ChannelLogLevel.DEBUG, "A new RLS LB config received: {0}", lbPolicyConfiguration);
+      // The lookup channel's service config is applied when that channel is created.
       boolean needToConnect = this.lbPolicyConfiguration == null
           || !this.lbPolicyConfiguration.getRouteLookupConfig().lookupService().equals(
           lbPolicyConfiguration.getRouteLookupConfig().lookupService());
@@ -74,11 +75,9 @@ final class RlsLoadBalancer extends LoadBalancer {
         logger.log(
             ChannelLogLevel.DEBUG, "LbPolicyConfiguration updated to {0}", lbPolicyConfiguration);
       }
-      // TODO(creamsoup): Support incremental updates to the remaining service config fields.
       this.lbPolicyConfiguration = lbPolicyConfiguration;
     }
-    return routeLookupClient.acceptResolvedAddressFactory(
-        childAddresses, lbPolicyConfiguration.getRouteLookupConfig().defaultTarget());
+    return routeLookupClient.acceptResolvedAddresses(childAddresses, lbPolicyConfiguration);
   }
 
   @Override

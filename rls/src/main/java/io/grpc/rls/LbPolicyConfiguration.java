@@ -24,8 +24,9 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import io.grpc.ChannelLogger.ChannelLogLevel;
 import io.grpc.ConnectivityState;
-import io.grpc.LoadBalancer;
+import io.grpc.LoadBalancer.FixedResultPicker;
 import io.grpc.LoadBalancer.Helper;
+import io.grpc.LoadBalancer.PickResult;
 import io.grpc.LoadBalancer.Subchannel;
 import io.grpc.LoadBalancer.SubchannelPicker;
 import io.grpc.LoadBalancerProvider;
@@ -36,12 +37,14 @@ import io.grpc.internal.ObjectPool;
 import io.grpc.rls.ChildLoadBalancerHelper.ChildLoadBalancerHelperProvider;
 import io.grpc.rls.RlsProtoData.RouteLookupConfig;
 import io.grpc.util.ForwardingLoadBalancerHelper;
+import io.grpc.util.GracefulSwitchLoadBalancer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 /** Configuration for RLS load balancing policy. */
@@ -210,7 +213,7 @@ final class LbPolicyConfiguration {
         new HashMap<>();
 
     private final ChildLoadBalancerHelperProvider childLbHelperProvider;
-    private final ChildLoadBalancingPolicy childPolicy;
+    private ChildLoadBalancingPolicy childPolicy;
     private ResolvedAddressFactory childLbResolvedAddressFactory;
 
     public RefCountedChildPolicyWrapperFactory(
@@ -227,12 +230,20 @@ final class LbPolicyConfiguration {
       childLbHelperProvider.init();
     }
 
-    Status acceptResolvedAddressFactory(ResolvedAddressFactory childLbResolvedAddressFactory) {
+    Status acceptResolvedAddressFactory(
+        ResolvedAddressFactory childLbResolvedAddressFactory,
+        ChildLoadBalancingPolicy childPolicy) {
       this.childLbResolvedAddressFactory = childLbResolvedAddressFactory;
+      this.childPolicy = childPolicy;
       Status status = Status.OK;
       for (RefCountedChildPolicyWrapper wrapper : childPolicyMap.values()) {
-        Status newStatus =
-            wrapper.childPolicyWrapper.acceptResolvedAddressFactory(childLbResolvedAddressFactory);
+        ChildPolicyWrapper child = wrapper.childPolicyWrapper;
+        if (!child.started) {
+          // Its queued start will read the current addresses and policy.
+          continue;
+        }
+        Status newStatus = child.acceptResolvedAddressFactory(childLbResolvedAddressFactory,
+            childPolicy);
         if (!newStatus.isOk()) {
           status = newStatus;
         }
@@ -245,11 +256,13 @@ final class LbPolicyConfiguration {
       RefCountedChildPolicyWrapper pooledChildPolicyWrapper = childPolicyMap.get(target);
       if (pooledChildPolicyWrapper == null) {
         ChildPolicyWrapper childPolicyWrapper = new ChildPolicyWrapper(
-            target, childPolicy, childLbHelperProvider);
+            target, childLbHelperProvider);
         pooledChildPolicyWrapper = RefCountedChildPolicyWrapper.of(childPolicyWrapper);
         childPolicyMap.put(target, pooledChildPolicyWrapper);
-        childPolicyWrapper.start(childLbResolvedAddressFactory);
-        return pooledChildPolicyWrapper.getObject();
+        pooledChildPolicyWrapper.getObject();
+        childPolicyWrapper.start(() -> childPolicyWrapper.acceptResolvedAddressFactory(
+            childLbResolvedAddressFactory, childPolicy));
+        return childPolicyWrapper;
       } else {
         ChildPolicyWrapper childPolicyWrapper = pooledChildPolicyWrapper.getObject();
         if (childPolicyWrapper.getPicker() != null) {
@@ -267,8 +280,7 @@ final class LbPolicyConfiguration {
       return retVal;
     }
 
-    /** Releases a reference and returns whether it was the last one. */
-    boolean release(ChildPolicyWrapper childPolicyWrapper) {
+    void release(ChildPolicyWrapper childPolicyWrapper) {
       checkNotNull(childPolicyWrapper, "childPolicyWrapper");
       String target = childPolicyWrapper.getTarget();
       RefCountedChildPolicyWrapper existing = childPolicyMap.get(target);
@@ -276,9 +288,8 @@ final class LbPolicyConfiguration {
       existing.returnObject(childPolicyWrapper);
       if (existing.isReleased()) {
         childPolicyMap.remove(target);
-        return true;
+        childPolicyWrapper.shutdown();
       }
-      return false;
     }
   }
 
@@ -290,44 +301,62 @@ final class LbPolicyConfiguration {
 
     private final String target;
     private final ChildPolicyReportingHelper helper;
-    private final LoadBalancer lb;
-    private final Object childLbConfig;
+    private GracefulSwitchLoadBalancer lb;
+    private ChildLoadBalancingPolicy childPolicy;
+    private ConfigOrError childConfig;
     private volatile SubchannelPicker picker;
-    private ConnectivityState state;
+    private volatile ConnectivityState state;
+    private boolean started;
+    private boolean shutdown;
 
     public ChildPolicyWrapper(
         String target,
-        ChildLoadBalancingPolicy childPolicy,
         ChildLoadBalancerHelperProvider childLbHelperProvider) {
       this.target = target;
       this.helper = new ChildPolicyReportingHelper(childLbHelperProvider);
-      LoadBalancerProvider lbProvider = childPolicy.getEffectiveLbProvider();
-      final ConfigOrError lbConfig =
-          lbProvider
-              .parseLoadBalancingPolicyConfig(
-                  childPolicy.getEffectiveChildPolicy(target));
-      this.lb = lbProvider.newLoadBalancer(helper);
-      this.childLbConfig = lbConfig.getConfig();
-      helper.getChannelLogger().log(
-          ChannelLogLevel.DEBUG, "RLS child lb created. config: {0}", childLbConfig);
+      lb = new GracefulSwitchLoadBalancer(helper);
     }
 
-    void start(ResolvedAddressFactory childLbResolvedAddressFactory) {
-      helper.getSynchronizationContext().execute(
-          new Runnable() {
-            @Override
-            public void run() {
-              if (!acceptResolvedAddressFactory(childLbResolvedAddressFactory).isOk()) {
-                helper.refreshNameResolution();
-              }
-              lb.requestConnection();
-            }
-          });
+    void start(Supplier<Status> applyCurrentConfig) {
+      helper.getSynchronizationContext().executeLater(() -> {
+        Status status = applyCurrentConfig.get();
+        started = true;
+        // Publish the child's initial state once, after GracefulSwitch installs it.
+        if (picker != null) {
+          helper.delegate.updateBalancingState(state, picker);
+        }
+        if (!status.isOk()) {
+          helper.refreshNameResolution();
+        }
+        lb.requestConnection();
+      });
     }
 
-    Status acceptResolvedAddressFactory(ResolvedAddressFactory childLbResolvedAddressFactory) {
+    Status acceptResolvedAddressFactory(ResolvedAddressFactory addresses,
+        ChildLoadBalancingPolicy newPolicy) {
       helper.getSynchronizationContext().throwIfNotInThisSynchronizationContext();
-      return lb.acceptResolvedAddresses(childLbResolvedAddressFactory.create(childLbConfig));
+      if (!newPolicy.equals(childPolicy)) {
+        childPolicy = newPolicy;
+        LoadBalancerProvider provider = newPolicy.getEffectiveLbProvider();
+        ConfigOrError parsed = provider.parseLoadBalancingPolicyConfig(
+            newPolicy.getEffectiveChildPolicy(target));
+        if (parsed.getError() != null) {
+          lb.shutdown();
+          lb = new GracefulSwitchLoadBalancer(helper);
+          childConfig = parsed;
+          helper.updateBalancingState(ConnectivityState.TRANSIENT_FAILURE,
+              new FixedResultPicker(PickResult.withError(parsed.getError())));
+        } else {
+          childConfig = ConfigOrError.fromConfig(GracefulSwitchLoadBalancer
+              .createLoadBalancingPolicyConfig(provider, parsed.getConfig()));
+          helper.getChannelLogger().log(
+              ChannelLogLevel.DEBUG, "RLS child lb config: {0}", parsed.getConfig());
+        }
+      }
+      if (childConfig.getError() != null) {
+        return childConfig.getError();
+      }
+      return lb.acceptResolvedAddresses(addresses.create(childConfig.getConfig()));
     }
 
     String getTarget() {
@@ -347,7 +376,7 @@ final class LbPolicyConfiguration {
     }
 
     void refreshState() {
-      helper.getSynchronizationContext().execute(
+      helper.getSynchronizationContext().executeLater(
           new Runnable() {
             @Override
             public void run() {
@@ -358,14 +387,11 @@ final class LbPolicyConfiguration {
     }
 
     void shutdown() {
-      helper.getSynchronizationContext().execute(
-          new Runnable() {
-            @Override
-            public void run() {
-              lb.shutdown();
-            }
-          }
-      );
+      helper.getSynchronizationContext().executeLater(() -> {
+        shutdown = true;
+        lb.shutdown();
+        helper.delegate.removeState();
+      });
     }
 
     @Override
@@ -400,9 +426,14 @@ final class LbPolicyConfiguration {
 
       @Override
       public void updateBalancingState(ConnectivityState newState, SubchannelPicker newPicker) {
+        if (shutdown) {
+          return;
+        }
         picker = newPicker;
         state = newState;
-        super.updateBalancingState(newState, newPicker);
+        if (started) {
+          super.updateBalancingState(newState, newPicker);
+        }
       }
     }
   }
@@ -437,7 +468,6 @@ final class LbPolicyConfiguration {
       long newCnt = --refCnt;
       checkState(newCnt != -1, "Cannot return never pooled childPolicyWrapper");
       if (newCnt == 0) {
-        childPolicyWrapper.shutdown();
         childPolicyWrapper = null;
       }
       return null;
