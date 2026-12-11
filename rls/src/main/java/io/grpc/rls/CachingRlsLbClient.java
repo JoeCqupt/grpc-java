@@ -499,10 +499,6 @@ final class CachingRlsLbClient {
         dataEntry.refreshBackoff.cleanup();
       }
       dataEntry.refreshBackoff = entry;
-      linkedHashLruCache.updateEntrySize(routeLookupRequestKey);
-      if (linkedHashLruCache.fitToLimit()) {
-        helper.triggerPendingRpcProcessing();
-      }
     } else {
       linkedHashLruCache.cacheAndClean(routeLookupRequestKey, entry);
     }
@@ -782,7 +778,8 @@ final class CachingRlsLbClient {
       }
       return targetSize + calcStringSize(response.getHeaderData()) + OBJ_OVERHEAD_B // response size
           + Long.SIZE * 2 + OBJ_OVERHEAD_B // Other fields
-          + (refreshBackoff == null ? 0 : refreshBackoff.getSizeBytes());
+          // Reserve space upfront, so a failed refresh does not trigger size eviction.
+          + BackoffCacheEntry.ESTIMATED_SIZE_BYTES;
     }
 
     @Override
@@ -833,6 +830,9 @@ final class CachingRlsLbClient {
    */
   private static final class BackoffCacheEntry extends CacheEntry {
 
+    // Rough estimate for the entry, its timer and retry state.
+    private static final int ESTIMATED_SIZE_BYTES = OBJ_OVERHEAD_B * 3 + Long.SIZE + 8;
+
     private final Status status;
     private final BackoffPolicy backoffPolicy;
     private final long expiryTimeNanos;
@@ -852,7 +852,7 @@ final class CachingRlsLbClient {
 
     @Override
     int getSizeBytes() {
-      return OBJ_OVERHEAD_B * 3 + Long.SIZE + 8; // 3 java objects, 1 long and a boolean
+      return ESTIMATED_SIZE_BYTES;
     }
 
     boolean isInBackoffPeriod() {

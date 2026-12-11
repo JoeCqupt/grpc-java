@@ -127,7 +127,11 @@ import org.mockito.junit.MockitoRule;
 @RunWith(JUnit4.class)
 public class CachingRlsLbClientTest {
 
-  private static final RouteLookupConfig ROUTE_LOOKUP_CONFIG = getRouteLookupConfig();
+  private static final long CACHE_SIZE_BYTES = 1000;
+  // The unreserved entry fits, but attaching backoff would put it over this limit.
+  private static final long TIGHT_CACHE_SIZE_BYTES = 300;
+  private static final RouteLookupConfig ROUTE_LOOKUP_CONFIG =
+      getRouteLookupConfig(CACHE_SIZE_BYTES);
   private static final int SERVER_LATENCY_MILLIS = 10;
   private static final String DEFAULT_TARGET = "fallback.cloudbigtable.googleapis.com";
 
@@ -181,6 +185,10 @@ public class CachingRlsLbClientTest {
   private String rlsChannelOverriddenAuthority;
 
   private void setUpRlsLbClient() {
+    setUpRlsLbClient(lbPolicyConfiguration);
+  }
+
+  private void setUpRlsLbClient(LbPolicyConfiguration config) {
     fakeThrottler.resetCounts();
     rlsLbClient =
         CachingRlsLbClient.newBuilder()
@@ -188,7 +196,7 @@ public class CachingRlsLbClientTest {
             .setResolvedAddressesFactory(resolvedAddressFactory)
             .setEvictionListener(evictionListener)
             .setHelper(helper)
-            .setLbPolicyConfig(lbPolicyConfiguration)
+            .setLbPolicyConfig(config)
             .setThrottler(fakeThrottler)
             .setTicker(fakeClock.getTicker())
             .build();
@@ -323,16 +331,27 @@ public class CachingRlsLbClientTest {
 
   @Test
   public void failedStaleRefresh_keepsRouteAndRetriesWithStaleHeader() throws Exception {
-    checkStaleRefreshBackoff(false);
+    checkStaleRefreshBackoff(false, CACHE_SIZE_BYTES);
   }
 
   @Test
   public void throttledStaleRefresh_keepsRouteAndRetriesWithStaleHeader() throws Exception {
-    checkStaleRefreshBackoff(true);
+    checkStaleRefreshBackoff(true, CACHE_SIZE_BYTES);
   }
 
-  private void checkStaleRefreshBackoff(boolean throttle) throws Exception {
-    setUpRlsLbClient();
+  @Test
+  public void failedStaleRefresh_doesNotEvictRouteAtCacheLimit() throws Exception {
+    checkStaleRefreshBackoff(false, TIGHT_CACHE_SIZE_BYTES);
+  }
+
+  @Test
+  public void throttledStaleRefresh_doesNotEvictRouteAtCacheLimit() throws Exception {
+    checkStaleRefreshBackoff(true, TIGHT_CACHE_SIZE_BYTES);
+  }
+
+  private void checkStaleRefreshBackoff(boolean throttle, long cacheSizeBytes) throws Exception {
+    setUpRlsLbClient(new LbPolicyConfiguration(
+        getRouteLookupConfig(cacheSizeBytes), null, childLbPolicy));
     RlsProtoData.RouteLookupRequestKey key = RlsProtoData.RouteLookupRequestKey.create(
         ImmutableMap.of("server", "bigtable.googleapis.com", "service-key", "foo",
             "method-key", "bar"));
@@ -1210,14 +1229,14 @@ public class CachingRlsLbClientTest {
     getInSyncContext(routeLookupRequestKey);
     fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
 
-    // Gauge values should reflect the new cache entry.
+    // The estimate for the new entry includes space for possible refresh backoff.
     gaugeBatchCallback.accept(mockBatchRecorder);
     inOrder.verify(mockBatchRecorder).recordLongGauge(
         argThat(new LongGaugeInstrumentArgumentMatcher("grpc.lb.rls.cache_entries")), eq(1L),
         any(), any());
     inOrder.verify(mockBatchRecorder)
         .recordLongGauge(argThat(new LongGaugeInstrumentArgumentMatcher("grpc.lb.rls.cache_size")),
-            eq(260L), any(), any());
+            eq(380L), any(), any());
 
     inOrder.verifyNoMoreInteractions();
 
@@ -1227,7 +1246,7 @@ public class CachingRlsLbClientTest {
     verify(mockGaugeRegistration).close();
   }
 
-  private static RouteLookupConfig getRouteLookupConfig() {
+  private static RouteLookupConfig getRouteLookupConfig(long cacheSizeBytes) {
     return RouteLookupConfig.builder()
         .grpcKeybuilders(ImmutableList.of(
             GrpcKeyBuilder.create(
@@ -1241,7 +1260,7 @@ public class CachingRlsLbClientTest {
         .lookupServiceTimeoutInNanos(TimeUnit.SECONDS.toNanos(10))
         .maxAgeInNanos(TimeUnit.SECONDS.toNanos(300))
         .staleAgeInNanos(TimeUnit.SECONDS.toNanos(240))
-        .cacheSizeBytes(1000)
+        .cacheSizeBytes(cacheSizeBytes)
         .defaultTarget(DEFAULT_TARGET)
         .build();
   }
