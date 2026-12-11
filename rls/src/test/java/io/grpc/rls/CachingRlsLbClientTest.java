@@ -74,8 +74,8 @@ import io.grpc.internal.ObjectPool;
 import io.grpc.internal.PickSubchannelArgsImpl;
 import io.grpc.internal.SharedResourcePool;
 import io.grpc.lookup.v1.RouteLookupServiceGrpc;
-import io.grpc.rls.CachingRlsLbClient.CacheEntry;
 import io.grpc.rls.CachingRlsLbClient.CachedRouteLookupResponse;
+import io.grpc.rls.CachingRlsLbClient.DefaultCacheEntry;
 import io.grpc.rls.CachingRlsLbClient.RlsPicker;
 import io.grpc.rls.LbPolicyConfiguration.ChildLoadBalancingPolicy;
 import io.grpc.rls.LbPolicyConfiguration.ChildPolicyWrapper;
@@ -141,7 +141,7 @@ public class CachingRlsLbClientTest {
   public final GrpcCleanupRule grpcCleanupRule = new GrpcCleanupRule();
 
   @Mock
-  private EvictionListener<RlsProtoData.RouteLookupRequestKey, CacheEntry> evictionListener;
+  private EvictionListener<RlsProtoData.RouteLookupRequestKey, DefaultCacheEntry> evictionListener;
   @Mock
   private SocketAddress socketAddress;
   @Mock
@@ -265,7 +265,8 @@ public class CachingRlsLbClientTest {
     fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
     inOrder
         .verify(evictionListener)
-        .onEviction(eq(routeLookupRequestKey), any(CacheEntry.class), eq(EvictionType.REPLACED));
+        .onEviction(
+            eq(routeLookupRequestKey), any(DefaultCacheEntry.class), eq(EvictionType.REPLACED));
 
     resp = getInSyncContext(routeLookupRequestKey);
 
@@ -281,7 +282,8 @@ public class CachingRlsLbClientTest {
     assertThat(resp.isPending()).isTrue();
     inOrder
         .verify(evictionListener)
-        .onEviction(eq(routeLookupRequestKey), any(CacheEntry.class), eq(EvictionType.EXPIRED));
+        .onEviction(
+            eq(routeLookupRequestKey), any(DefaultCacheEntry.class), eq(EvictionType.EXPIRED));
 
     inOrder.verifyNoMoreInteractions();
   }
@@ -465,7 +467,8 @@ public class CachingRlsLbClientTest {
     verifyNoInteractions(evictionListener);
 
     fakeClock.forwardTime(2, TimeUnit.MINUTES);
-    verify(evictionListener).onEviction(eq(key), any(CacheEntry.class), eq(EvictionType.EXPIRED));
+    verify(evictionListener)
+        .onEviction(eq(key), any(DefaultCacheEntry.class), eq(EvictionType.EXPIRED));
   }
 
   @Test
