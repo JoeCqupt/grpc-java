@@ -129,7 +129,7 @@ public class CachingRlsLbClientTest {
 
   private static final long CACHE_SIZE_BYTES = 1000;
   // The unreserved entry fits, but attaching backoff would put it over this limit.
-  private static final long TIGHT_CACHE_SIZE_BYTES = 300;
+  private static final long TIGHT_CACHE_SIZE_BYTES = 200;
   private static final RouteLookupConfig ROUTE_LOOKUP_CONFIG =
       getRouteLookupConfig(CACHE_SIZE_BYTES);
   private static final int SERVER_LATENCY_MILLIS = 10;
@@ -1264,7 +1264,7 @@ public class CachingRlsLbClientTest {
         any(), any());
     inOrder.verify(mockBatchRecorder)
         .recordLongGauge(argThat(new LongGaugeInstrumentArgumentMatcher("grpc.lb.rls.cache_size")),
-            eq(324L), any(), any());
+            eq(212L), any(), any());
 
     inOrder.verifyNoMoreInteractions();
 

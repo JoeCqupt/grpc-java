@@ -749,7 +749,7 @@ final class CachingRlsLbClient {
         targetSize += calcStringSize(target);
       }
       return targetSize + calcStringSize(response.getHeaderData()) + OBJ_OVERHEAD_B // response size
-          + Long.SIZE * 2 + OBJ_OVERHEAD_B; // Other fields
+          + Long.BYTES * 2 + OBJ_OVERHEAD_B; // Other fields
     }
 
     boolean isExpired(long now) {
