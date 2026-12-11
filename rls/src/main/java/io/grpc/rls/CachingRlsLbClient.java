@@ -328,7 +328,7 @@ final class CachingRlsLbClient {
           routeLookupRequestKey);
       // Cache updated, but no need to call updateBalancingState because no RPCs were queued waiting
       // on this result
-      return CachedRouteLookupResponse.backoffResponse(recordBackoff(
+      return CachedRouteLookupResponse.backoffEntry(createBackOffEntry(
           routeLookupRequestKey, Status.RESOURCE_EXHAUSTED.withDescription("RLS throttled"),
           backoffPolicy));
     }
@@ -375,8 +375,8 @@ final class CachingRlsLbClient {
   final CachedRouteLookupResponse get(final RouteLookupRequestKey routeLookupRequestKey) {
     synchronized (lock) {
       CacheEntry cacheEntry = linkedHashLruCache.read(routeLookupRequestKey);
-      BackoffState backoff = cacheEntry == null ? null : cacheEntry.backoff;
-      CachedRouteData data = cacheEntry == null ? null : cacheEntry.data;
+      BackoffCacheEntry backoff = cacheEntry == null ? null : cacheEntry.backoff;
+      DataCacheEntry data = cacheEntry == null ? null : cacheEntry.data;
       long now = ticker.read();
       if (data != null && !data.isExpired(now)) {
         if (data.isStaled(now) && (backoff == null || !backoff.isInBackoffPeriod())
@@ -385,10 +385,10 @@ final class CachingRlsLbClient {
           asyncRlsCall(routeLookupRequestKey, backoff == null ? null : backoff.backoffPolicy,
               RouteLookupRequest.Reason.REASON_STALE, data.getHeaderData());
         }
-        return CachedRouteLookupResponse.dataResponse(data);
+        return CachedRouteLookupResponse.dataEntry(data);
       }
       if (backoff != null && backoff.isInBackoffPeriod()) {
-        return CachedRouteLookupResponse.backoffResponse(backoff);
+        return CachedRouteLookupResponse.backoffEntry(backoff);
       }
       PendingCacheEntry pendingEntry = pendingCallCache.get(routeLookupRequestKey);
       if (pendingEntry != null) {
@@ -442,10 +442,11 @@ final class CachingRlsLbClient {
 
       try {
         createDataEntry(entry.routeLookupRequestKey, Futures.getDone(entry.pendingCall));
-        // Cache updated. CachedRouteData constructor indirectly calls updateBalancingState() to
+        // Cache updated. DataCacheEntry constructor indirectly calls updateBalancingState() to
         // reattempt picks when the child LB is done connecting
       } catch (Exception e) {
-        recordBackoff(entry.routeLookupRequestKey, Status.fromThrowable(e), entry.backoffPolicy);
+        createBackOffEntry(entry.routeLookupRequestKey, Status.fromThrowable(e),
+            entry.backoffPolicy);
         // Cache updated. updateBalancingState() to reattempt picks
         helper.triggerPendingRpcProcessing();
       }
@@ -459,14 +460,14 @@ final class CachingRlsLbClient {
         ChannelLogLevel.DEBUG,
         "[RLS Entry {0}] Transition to data cache: routeLookupResponse={1}",
         routeLookupRequestKey, routeLookupResponse);
-    CachedRouteData data = new CachedRouteData(routeLookupResponse);
-    // Constructor for CachedRouteData causes updateBalancingState, but the picks can't happen until
+    DataCacheEntry data = new DataCacheEntry(routeLookupResponse);
+    // Constructor for DataCacheEntry causes updateBalancingState, but the picks can't happen until
     // this cache update because the lock is held
     linkedHashLruCache.cacheAndClean(routeLookupRequestKey, new CacheEntry(data, null));
   }
 
   @GuardedBy("lock")
-  private BackoffState recordBackoff(RouteLookupRequestKey routeLookupRequestKey,
+  private BackoffCacheEntry createBackOffEntry(RouteLookupRequestKey routeLookupRequestKey,
       Status status, @Nullable BackoffPolicy backoffPolicy) {
     if (backoffPolicy == null) {
       backoffPolicy = backoffProvider.get();
@@ -476,10 +477,11 @@ final class CachingRlsLbClient {
         ChannelLogLevel.DEBUG,
         "[RLS Entry {0}] Transition to back off: status={1}, delayNanos={2}",
         routeLookupRequestKey, status, delayNanos);
-    BackoffState backoff = new BackoffState(status, backoffPolicy, ticker.read() + delayNanos * 2);
+    BackoffCacheEntry backoff =
+        new BackoffCacheEntry(status, backoffPolicy, ticker.read() + delayNanos * 2);
     // Lock is held, so the task can't execute before the assignment
     backoff.scheduledFuture = scheduledExecutorService.schedule(
-        () -> onBackoffTimer(backoff), delayNanos, TimeUnit.NANOSECONDS);
+        () -> refreshBackoffEntry(backoff), delayNanos, TimeUnit.NANOSECONDS);
     CacheEntry entry = linkedHashLruCache.read(routeLookupRequestKey);
     if (entry == null) {
       linkedHashLruCache.cacheAndClean(routeLookupRequestKey, new CacheEntry(null, backoff));
@@ -493,10 +495,10 @@ final class CachingRlsLbClient {
     return backoff;
   }
 
-  private void onBackoffTimer(BackoffState backoff) {
+  private void refreshBackoffEntry(BackoffCacheEntry entry) {
     synchronized (lock) {
       // This checks whether the task has been cancelled and prevents a second execution.
-      if (!backoff.scheduledFuture.cancel(false)) {
+      if (!entry.scheduledFuture.cancel(false)) {
         // Future was previously cancelled
         return;
       }
@@ -535,43 +537,43 @@ final class CachingRlsLbClient {
   }
 
   /**
-   * The result of a cache lookup used by the picker.
+   * Viewer class for cached {@link RouteLookupResponse} and associated {@link ChildPolicyWrapper}.
    */
   static final class CachedRouteLookupResponse {
-    // A response has exactly one of route data, a pending call, or backoff state.
+    // Should only have 1 of following 3 cache entries
     @Nullable
-    private final CachedRouteData routeData;
+    private final DataCacheEntry dataCacheEntry;
     @Nullable
     private final PendingCacheEntry pendingCacheEntry;
     @Nullable
-    private final BackoffState backoffState;
+    private final BackoffCacheEntry backoffCacheEntry;
 
     CachedRouteLookupResponse(
-        CachedRouteData routeData,
+        DataCacheEntry dataCacheEntry,
         PendingCacheEntry pendingCacheEntry,
-        BackoffState backoffState) {
-      this.routeData = routeData;
+        BackoffCacheEntry backoffCacheEntry) {
+      this.dataCacheEntry = dataCacheEntry;
       this.pendingCacheEntry = pendingCacheEntry;
-      this.backoffState = backoffState;
-      checkState((routeData != null ^ pendingCacheEntry != null ^ backoffState != null)
-          && !(routeData != null && pendingCacheEntry != null && backoffState != null),
-          "Expected exactly one route lookup result");
+      this.backoffCacheEntry = backoffCacheEntry;
+      checkState((dataCacheEntry != null ^ pendingCacheEntry != null ^ backoffCacheEntry != null)
+          && !(dataCacheEntry != null && pendingCacheEntry != null && backoffCacheEntry != null),
+          "Expected only 1 cache entry value provided");
     }
 
     static CachedRouteLookupResponse pendingResponse(PendingCacheEntry pendingEntry) {
       return new CachedRouteLookupResponse(null, pendingEntry, null);
     }
 
-    static CachedRouteLookupResponse backoffResponse(BackoffState backoff) {
-      return new CachedRouteLookupResponse(null, null, backoff);
+    static CachedRouteLookupResponse backoffEntry(BackoffCacheEntry backoffEntry) {
+      return new CachedRouteLookupResponse(null, null, backoffEntry);
     }
 
-    static CachedRouteLookupResponse dataResponse(CachedRouteData data) {
-      return new CachedRouteLookupResponse(data, null, null);
+    static CachedRouteLookupResponse dataEntry(DataCacheEntry dataEntry) {
+      return new CachedRouteLookupResponse(dataEntry, null, null);
     }
 
     boolean hasData() {
-      return routeData != null;
+      return dataCacheEntry != null;
     }
 
     @Nullable
@@ -579,7 +581,7 @@ final class CachingRlsLbClient {
       if (!hasData()) {
         return null;
       }
-      return routeData.getChildPolicyWrapper();
+      return dataCacheEntry.getChildPolicyWrapper();
     }
 
     @VisibleForTesting
@@ -588,7 +590,7 @@ final class CachingRlsLbClient {
       if (!hasData()) {
         return null;
       }
-      return routeData.getChildPolicyWrapper(target);
+      return dataCacheEntry.getChildPolicyWrapper(target);
     }
 
     @Nullable
@@ -596,11 +598,11 @@ final class CachingRlsLbClient {
       if (!hasData()) {
         return null;
       }
-      return routeData.getHeaderData();
+      return dataCacheEntry.getHeaderData();
     }
 
     boolean hasError() {
-      return backoffState != null;
+      return backoffCacheEntry != null;
     }
 
     boolean isPending() {
@@ -612,20 +614,20 @@ final class CachingRlsLbClient {
       if (!hasError()) {
         return null;
       }
-      return backoffState.getStatus();
+      return backoffCacheEntry.getStatus();
     }
 
     @Override
     public String toString() {
       ToStringHelper toStringHelper = MoreObjects.toStringHelper(this);
-      if (routeData != null) {
-        toStringHelper.add("routeData", routeData);
+      if (dataCacheEntry != null) {
+        toStringHelper.add("dataCacheEntry", dataCacheEntry);
       }
       if (pendingCacheEntry != null) {
         toStringHelper.add("pendingCacheEntry", pendingCacheEntry);
       }
-      if (backoffState != null) {
-        toStringHelper.add("backoffState", backoffState);
+      if (backoffCacheEntry != null) {
+        toStringHelper.add("backoffCacheEntry", backoffCacheEntry);
       }
       return toStringHelper.toString();
     }
@@ -659,18 +661,18 @@ final class CachingRlsLbClient {
   static final class CacheEntry {
 
     @Nullable
-    private final CachedRouteData data;
+    private final DataCacheEntry data;
     @Nullable
-    private BackoffState backoff;
+    private BackoffCacheEntry backoff;
 
-    CacheEntry(@Nullable CachedRouteData data, @Nullable BackoffState backoff) {
+    CacheEntry(@Nullable DataCacheEntry data, @Nullable BackoffCacheEntry backoff) {
       this.data = data;
       this.backoff = backoff;
     }
 
     int getSizeBytes() {
       // Reserve space upfront so starting backoff cannot trigger size-based eviction.
-      return (data == null ? 0 : data.getSizeBytes()) + BackoffState.ESTIMATED_SIZE_BYTES;
+      return (data == null ? 0 : data.getSizeBytes()) + BackoffCacheEntry.ESTIMATED_SIZE_BYTES;
     }
 
     boolean isExpired(long now) {
@@ -693,7 +695,7 @@ final class CachingRlsLbClient {
   }
 
   /** The last successful route lookup and the child policies it owns. */
-  private final class CachedRouteData {
+  private final class DataCacheEntry {
     private final RouteLookupResponse response;
     private final long minEvictionTime;
     private final long expireTime;
@@ -701,7 +703,7 @@ final class CachingRlsLbClient {
     private final List<ChildPolicyWrapper> childPolicyWrappers;
 
     // GuardedBy CachingRlsLbClient.lock
-    CachedRouteData(RouteLookupResponse response) {
+    DataCacheEntry(RouteLookupResponse response) {
       this.response = checkNotNull(response, "response");
       checkState(!response.targets().isEmpty(), "No targets returned by RLS");
       childPolicyWrappers =
@@ -784,7 +786,7 @@ final class CachingRlsLbClient {
   }
 
   /** Retry policy, timer, and last error of the lookup for a key. */
-  private static final class BackoffState {
+  private static final class BackoffCacheEntry {
 
     // Rough estimate for the state and its associated objects.
     private static final int ESTIMATED_SIZE_BYTES = OBJ_OVERHEAD_B * 3 + Long.BYTES + 8;
@@ -794,7 +796,7 @@ final class CachingRlsLbClient {
     private final long expiryTimeNanos;
     private Future<?> scheduledFuture;
 
-    BackoffState(Status status, BackoffPolicy backoffPolicy, long expiryTimeNanos) {
+    BackoffCacheEntry(Status status, BackoffPolicy backoffPolicy, long expiryTimeNanos) {
       this.status = checkNotNull(status, "status");
       this.backoffPolicy = checkNotNull(backoffPolicy, "backoffPolicy");
       this.expiryTimeNanos = expiryTimeNanos;
