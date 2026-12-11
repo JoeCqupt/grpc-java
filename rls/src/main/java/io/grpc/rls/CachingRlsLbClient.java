@@ -230,8 +230,9 @@ final class CachingRlsLbClient {
           wasInTransientFailure = false;
           synchronized (lock) {
             boolean anyBackoffsCanceled = false;
-            for (DefaultCacheEntry value : linkedHashLruCache.values()) {
-              if (value.backoff != null && value.backoff.scheduledFuture.cancel(false)) {
+            for (CacheEntry value : linkedHashLruCache.values()) {
+              BackoffCacheEntry backoff = ((DefaultCacheEntry) value).backoff;
+              if (backoff != null && backoff.scheduledFuture.cancel(false)) {
                 anyBackoffsCanceled = true;
               }
             }
@@ -374,7 +375,7 @@ final class CachingRlsLbClient {
   @CheckReturnValue
   final CachedRouteLookupResponse get(final RouteLookupRequestKey routeLookupRequestKey) {
     synchronized (lock) {
-      DefaultCacheEntry cacheEntry = linkedHashLruCache.read(routeLookupRequestKey);
+      DefaultCacheEntry cacheEntry = linkedHashLruCache.readEntry(routeLookupRequestKey);
       BackoffCacheEntry backoff = cacheEntry == null ? null : cacheEntry.backoff;
       DataCacheEntry data = cacheEntry == null ? null : cacheEntry.data;
       long now = ticker.read();
@@ -483,7 +484,7 @@ final class CachingRlsLbClient {
     // Lock is held, so the task can't execute before the assignment
     backoff.scheduledFuture = scheduledExecutorService.schedule(
         () -> refreshBackoffEntry(backoff), delayNanos, TimeUnit.NANOSECONDS);
-    DefaultCacheEntry entry = linkedHashLruCache.read(routeLookupRequestKey);
+    DefaultCacheEntry entry = linkedHashLruCache.readEntry(routeLookupRequestKey);
     if (entry == null) {
       linkedHashLruCache.cacheAndClean(routeLookupRequestKey, new DefaultCacheEntry(null, backoff));
     } else {
@@ -658,15 +659,15 @@ final class CachingRlsLbClient {
     }
   }
 
-  /** Common operations for a cache entry and its components. */
-  private abstract static class CacheEntry {
+  /** Common cache entry data for {@link RlsAsyncLruCache}. */
+  abstract static class CacheEntry {
     abstract int getSizeBytes();
 
     abstract boolean isExpired(long now);
 
     abstract void cleanup();
 
-    boolean isOldEnoughToBeEvicted(long now) {
+    protected boolean isOldEnoughToBeEvicted(long now) {
       return true;
     }
   }
@@ -699,7 +700,7 @@ final class CachingRlsLbClient {
     }
 
     @Override
-    boolean isOldEnoughToBeEvicted(long now) {
+    protected boolean isOldEnoughToBeEvicted(long now) {
       return data == null || data.isOldEnoughToBeEvicted(now);
     }
 
@@ -714,8 +715,8 @@ final class CachingRlsLbClient {
     }
   }
 
-  /** The last successful route lookup and the child policies it owns. */
-  private final class DataCacheEntry extends CacheEntry {
+  /** Implementation of {@link CacheEntry} contains valid data. */
+  final class DataCacheEntry extends CacheEntry {
     private final RouteLookupResponse response;
     private final long minEvictionTime;
     private final long expireTime;
@@ -785,7 +786,7 @@ final class CachingRlsLbClient {
     }
 
     @Override
-    boolean isOldEnoughToBeEvicted(long now) {
+    protected boolean isOldEnoughToBeEvicted(long now) {
       return minEvictionTime - now <= 0;
     }
 
@@ -809,7 +810,10 @@ final class CachingRlsLbClient {
     }
   }
 
-  /** Retry policy, timer, and last error of the lookup for a key. */
+  /**
+   * Implementation of {@link CacheEntry} contains error. This entry will transition to pending
+   * status when the backoff time is expired.
+   */
   private static final class BackoffCacheEntry extends CacheEntry {
 
     // Rough estimate for the state and its associated objects.
@@ -841,7 +845,7 @@ final class CachingRlsLbClient {
 
     @Override
     boolean isExpired(long nowNanos) {
-      return expiryTimeNanos - nowNanos < 0;
+      return nowNanos > expiryTimeNanos;
     }
 
     @Override
@@ -870,7 +874,7 @@ final class CachingRlsLbClient {
     private Throttler throttler = new HappyThrottler();
     private ResolvedAddressFactory resolvedAddressFactory;
     private Ticker ticker = Ticker.systemTicker();
-    private EvictionListener<RouteLookupRequestKey, DefaultCacheEntry> evictionListener;
+    private EvictionListener<RouteLookupRequestKey, CacheEntry> evictionListener;
     private BackoffPolicy.Provider backoffProvider = new ExponentialBackoffPolicy.Provider();
 
     Builder setHelper(Helper helper) {
@@ -904,7 +908,7 @@ final class CachingRlsLbClient {
     }
 
     Builder setEvictionListener(
-        @Nullable EvictionListener<RouteLookupRequestKey, DefaultCacheEntry> evictionListener) {
+        @Nullable EvictionListener<RouteLookupRequestKey, CacheEntry> evictionListener) {
       this.evictionListener = evictionListener;
       return this;
     }
@@ -922,21 +926,21 @@ final class CachingRlsLbClient {
   }
 
   /**
-   * When any {@link DefaultCacheEntry} is evicted from {@link LruCache}, it performs {@link
-   * DefaultCacheEntry#cleanup()} after original {@link EvictionListener} is finished.
+   * When any {@link CacheEntry} is evicted from {@link LruCache}, it performs {@link
+   * CacheEntry#cleanup()} after original {@link EvictionListener} is finished.
    */
   private static final class AutoCleaningEvictionListener
-      implements EvictionListener<RouteLookupRequestKey, DefaultCacheEntry> {
+      implements EvictionListener<RouteLookupRequestKey, CacheEntry> {
 
-    private final EvictionListener<RouteLookupRequestKey, DefaultCacheEntry> delegate;
+    private final EvictionListener<RouteLookupRequestKey, CacheEntry> delegate;
 
     AutoCleaningEvictionListener(
-        @Nullable EvictionListener<RouteLookupRequestKey, DefaultCacheEntry> delegate) {
+        @Nullable EvictionListener<RouteLookupRequestKey, CacheEntry> delegate) {
       this.delegate = delegate;
     }
 
     @Override
-    public void onEviction(RouteLookupRequestKey key, DefaultCacheEntry value, EvictionType cause) {
+    public void onEviction(RouteLookupRequestKey key, CacheEntry value, EvictionType cause) {
       if (delegate != null) {
         delegate.onEviction(key, value, cause);
       }
@@ -959,31 +963,36 @@ final class CachingRlsLbClient {
     }
   }
 
-  /** Implementation of {@link LinkedHashLruCache} for RLS. */
+  /** RLS cache that stores one {@link DefaultCacheEntry} per key. */
   private static final class RlsAsyncLruCache
-      extends LinkedHashLruCache<RouteLookupRequestKey, DefaultCacheEntry> {
+      extends LinkedHashLruCache<RouteLookupRequestKey, CacheEntry> {
     private final RlsLbHelper helper;
 
     RlsAsyncLruCache(long maxEstimatedSizeBytes,
-        @Nullable EvictionListener<RouteLookupRequestKey, DefaultCacheEntry> evictionListener,
+        @Nullable EvictionListener<RouteLookupRequestKey, CacheEntry> evictionListener,
         Ticker ticker, RlsLbHelper helper) {
       super(maxEstimatedSizeBytes, evictionListener, ticker);
       this.helper = checkNotNull(helper, "helper");
     }
 
+    @Nullable
+    DefaultCacheEntry readEntry(RouteLookupRequestKey key) {
+      return (DefaultCacheEntry) read(key);
+    }
+
     @Override
-    protected boolean isExpired(RouteLookupRequestKey key, DefaultCacheEntry value, long nowNanos) {
+    protected boolean isExpired(RouteLookupRequestKey key, CacheEntry value, long nowNanos) {
       return value.isExpired(nowNanos);
     }
 
     @Override
-    protected int estimateSizeOf(RouteLookupRequestKey key, DefaultCacheEntry value) {
+    protected int estimateSizeOf(RouteLookupRequestKey key, CacheEntry value) {
       return value.getSizeBytes();
     }
 
     @Override
     protected boolean shouldInvalidateEldestEntry(
-        RouteLookupRequestKey eldestKey, DefaultCacheEntry eldestValue, long now) {
+        RouteLookupRequestKey eldestKey, CacheEntry eldestValue, long now) {
       if (!eldestValue.isOldEnoughToBeEvicted(now)) {
         return false;
       }
@@ -992,8 +1001,8 @@ final class CachingRlsLbClient {
       return this.estimatedSizeBytes() > this.estimatedMaxSizeBytes();
     }
 
-    public DefaultCacheEntry cacheAndClean(RouteLookupRequestKey key, DefaultCacheEntry value) {
-      DefaultCacheEntry newEntry = cache(key, value);
+    public CacheEntry cacheAndClean(RouteLookupRequestKey key, DefaultCacheEntry value) {
+      CacheEntry newEntry = cache(key, value);
 
       // force cleanup if new entry pushed cache over max size (in bytes)
       if (fitToLimit()) {
