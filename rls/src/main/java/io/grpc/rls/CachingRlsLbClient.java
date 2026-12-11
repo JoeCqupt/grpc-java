@@ -454,16 +454,17 @@ final class CachingRlsLbClient {
   }
 
   @GuardedBy("lock")
-  private void createDataEntry(
+  private DataCacheEntry createDataEntry(
       RouteLookupRequestKey routeLookupRequestKey, RouteLookupResponse routeLookupResponse) {
     logger.log(
         ChannelLogLevel.DEBUG,
         "[RLS Entry {0}] Transition to data cache: routeLookupResponse={1}",
         routeLookupRequestKey, routeLookupResponse);
-    DataCacheEntry data = new DataCacheEntry(routeLookupResponse);
+    DataCacheEntry entry = new DataCacheEntry(routeLookupResponse);
     // Constructor for DataCacheEntry causes updateBalancingState, but the picks can't happen until
     // this cache update because the lock is held
-    linkedHashLruCache.cacheAndClean(routeLookupRequestKey, new CacheEntry(data, null));
+    linkedHashLruCache.cacheAndClean(routeLookupRequestKey, new CacheEntry(entry, null));
+    return entry;
   }
 
   @GuardedBy("lock")
