@@ -441,6 +441,34 @@ public class CachingRlsLbClientTest {
   }
 
   @Test
+  public void periodicCleanup_evictsOnlyAfterRouteAndBackoffExpire() throws Exception {
+    setUpRlsLbClient();
+    RlsProtoData.RouteLookupRequestKey key = RlsProtoData.RouteLookupRequestKey.create(
+        ImmutableMap.of("server", "bigtable.googleapis.com", "service-key", "foo",
+            "method-key", "bar"));
+    rlsServerImpl.setLookupTable(
+        ImmutableMap.of(key, RouteLookupResponse.create(ImmutableList.of("target"), "header")));
+    assertThat(getInSyncContext(key).isPending()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+
+    fakeClock.forwardTime(ROUTE_LOOKUP_CONFIG.staleAgeInNanos(), TimeUnit.NANOSECONDS);
+    fakeBackoffProvider.nextPolicy = createBackoffPolicy(100, TimeUnit.SECONDS);
+    rlsServerImpl.setLookupTable(ImmutableMap.of());
+    assertThat(getInSyncContext(key).hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+
+    long timeUntilRouteExpires =
+        ROUTE_LOOKUP_CONFIG.maxAgeInNanos() - ROUTE_LOOKUP_CONFIG.staleAgeInNanos();
+    fakeClock.forwardTime(timeUntilRouteExpires, TimeUnit.NANOSECONDS);
+    // Run a sweep after the route expires but before the backoff state expires.
+    fakeClock.forwardTime(1, TimeUnit.MINUTES);
+    verifyNoInteractions(evictionListener);
+
+    fakeClock.forwardTime(2, TimeUnit.MINUTES);
+    verify(evictionListener).onEviction(eq(key), any(CacheEntry.class), eq(EvictionType.EXPIRED));
+  }
+
+  @Test
   public void updatedHeaderData_replacesCachedHeaderData() throws Exception {
     setUpRlsLbClient();
     RlsProtoData.RouteLookupRequestKey routeLookupRequestKey =
@@ -1236,7 +1264,7 @@ public class CachingRlsLbClientTest {
         any(), any());
     inOrder.verify(mockBatchRecorder)
         .recordLongGauge(argThat(new LongGaugeInstrumentArgumentMatcher("grpc.lb.rls.cache_size")),
-            eq(380L), any(), any());
+            eq(324L), any(), any());
 
     inOrder.verifyNoMoreInteractions();
 
