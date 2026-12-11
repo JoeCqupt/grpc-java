@@ -964,6 +964,8 @@ final class CachingRlsLbClient {
 
     public CacheEntry cacheAndClean(RouteLookupRequestKey key, CacheEntry value) {
       CacheEntry newEntry = cache(key, value);
+
+      // force cleanup if new entry pushed cache over max size (in bytes)
       if (fitToLimit()) {
         helper.triggerPendingRpcProcessing();
       }
