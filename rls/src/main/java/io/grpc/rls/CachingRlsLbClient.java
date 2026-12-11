@@ -490,7 +490,6 @@ final class CachingRlsLbClient {
         entry.backoff.cleanup();
       }
       entry.backoff = backoff;
-      linkedHashLruCache.updateSizeAndClean(routeLookupRequestKey);
     }
     return backoff;
   }
@@ -671,8 +670,8 @@ final class CachingRlsLbClient {
     }
 
     int getSizeBytes() {
-      return (data == null ? 0 : data.getSizeBytes())
-          + (backoff == null ? 0 : backoff.getSizeBytes());
+      // Reserve space upfront so starting backoff cannot trigger size-based eviction.
+      return (data == null ? 0 : data.getSizeBytes()) + BackoffState.ESTIMATED_SIZE_BYTES;
     }
 
     boolean isExpired(long now) {
@@ -788,6 +787,9 @@ final class CachingRlsLbClient {
   /** Retry policy, timer, and last error of the lookup for a key. */
   private static final class BackoffState {
 
+    // Rough estimate for the state and its associated objects.
+    private static final int ESTIMATED_SIZE_BYTES = OBJ_OVERHEAD_B * 3 + Long.SIZE + 8;
+
     private final Status status;
     private final BackoffPolicy backoffPolicy;
     private final long expiryTimeNanos;
@@ -801,10 +803,6 @@ final class CachingRlsLbClient {
 
     Status getStatus() {
       return status;
-    }
-
-    int getSizeBytes() {
-      return OBJ_OVERHEAD_B * 3 + Long.SIZE + 8; // 3 java objects, 1 long and a boolean
     }
 
     boolean isInBackoffPeriod() {
@@ -964,20 +962,10 @@ final class CachingRlsLbClient {
 
     public CacheEntry cacheAndClean(RouteLookupRequestKey key, CacheEntry value) {
       CacheEntry newEntry = cache(key, value);
-
-      cleanToLimit();
-      return newEntry;
-    }
-
-    void updateSizeAndClean(RouteLookupRequestKey key) {
-      updateEntrySize(key);
-      cleanToLimit();
-    }
-
-    private void cleanToLimit() {
       if (fitToLimit()) {
         helper.triggerPendingRpcProcessing();
       }
+      return newEntry;
     }
   }
 
