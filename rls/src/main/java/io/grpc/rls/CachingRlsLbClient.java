@@ -963,7 +963,7 @@ final class CachingRlsLbClient {
     }
   }
 
-  /** RLS cache that stores one {@link DefaultCacheEntry} per key. */
+  /** Implementation of {@link LinkedHashLruCache} for RLS. */
   private static final class RlsAsyncLruCache
       extends LinkedHashLruCache<RouteLookupRequestKey, CacheEntry> {
     private final RlsLbHelper helper;
