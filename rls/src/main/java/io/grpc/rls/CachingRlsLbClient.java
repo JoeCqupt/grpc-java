@@ -658,8 +658,21 @@ final class CachingRlsLbClient {
     }
   }
 
+  /** Common operations for a cache entry and its components. */
+  private abstract static class Entry {
+    abstract int getSizeBytes();
+
+    abstract boolean isExpired(long now);
+
+    abstract void cleanup();
+
+    boolean isOldEnoughToBeEvicted(long now) {
+      return true;
+    }
+  }
+
   /** A key can have a cached response and a refresh backoff at the same time. */
-  static final class CacheEntry {
+  static final class CacheEntry extends Entry {
 
     @Nullable
     private final DataCacheEntry data;
@@ -671,20 +684,26 @@ final class CachingRlsLbClient {
       this.backoff = backoff;
     }
 
+    @Override
     int getSizeBytes() {
       // Reserve space upfront so starting backoff cannot trigger size-based eviction.
-      return (data == null ? 0 : data.getSizeBytes()) + BackoffCacheEntry.ESTIMATED_SIZE_BYTES;
+      int backoffSize = backoff == null ? BackoffCacheEntry.ESTIMATED_SIZE_BYTES
+          : backoff.getSizeBytes();
+      return (data == null ? 0 : data.getSizeBytes()) + backoffSize;
     }
 
+    @Override
     boolean isExpired(long now) {
       return (data == null || data.isExpired(now))
           && (backoff == null || backoff.isExpired(now));
     }
 
+    @Override
     boolean isOldEnoughToBeEvicted(long now) {
       return data == null || data.isOldEnoughToBeEvicted(now);
     }
 
+    @Override
     void cleanup() {
       if (backoff != null) {
         backoff.cleanup();
@@ -696,7 +715,7 @@ final class CachingRlsLbClient {
   }
 
   /** The last successful route lookup and the child policies it owns. */
-  private final class DataCacheEntry {
+  private final class DataCacheEntry extends Entry {
     private final RouteLookupResponse response;
     private final long minEvictionTime;
     private final long expireTime;
@@ -746,6 +765,7 @@ final class CachingRlsLbClient {
       return target.length() * BYTES_PER_CHAR + STRING_OVERHEAD_BYTES;
     }
 
+    @Override
     int getSizeBytes() {
       int targetSize = 0;
       for (String target : response.targets()) {
@@ -755,6 +775,7 @@ final class CachingRlsLbClient {
           + Long.BYTES * 2 + OBJ_OVERHEAD_B; // Other fields
     }
 
+    @Override
     boolean isExpired(long now) {
       return expireTime - now <= 0;
     }
@@ -763,10 +784,12 @@ final class CachingRlsLbClient {
       return staleTime - now <= 0;
     }
 
+    @Override
     boolean isOldEnoughToBeEvicted(long now) {
       return minEvictionTime - now <= 0;
     }
 
+    @Override
     void cleanup() {
       synchronized (lock) {
         for (ChildPolicyWrapper policyWrapper : childPolicyWrappers) {
@@ -787,7 +810,7 @@ final class CachingRlsLbClient {
   }
 
   /** Retry policy, timer, and last error of the lookup for a key. */
-  private static final class BackoffCacheEntry {
+  private static final class BackoffCacheEntry extends Entry {
 
     // Rough estimate for the state and its associated objects.
     private static final int ESTIMATED_SIZE_BYTES = OBJ_OVERHEAD_B * 3 + Long.BYTES + 8;
@@ -807,14 +830,21 @@ final class CachingRlsLbClient {
       return status;
     }
 
+    @Override
+    int getSizeBytes() {
+      return ESTIMATED_SIZE_BYTES;
+    }
+
     boolean isInBackoffPeriod() {
       return !scheduledFuture.isDone();
     }
 
+    @Override
     boolean isExpired(long nowNanos) {
       return expiryTimeNanos - nowNanos < 0;
     }
 
+    @Override
     void cleanup() {
       scheduledFuture.cancel(false);
     }
