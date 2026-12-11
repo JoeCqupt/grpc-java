@@ -32,6 +32,7 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.common.base.Converter;
@@ -318,6 +319,106 @@ public class CachingRlsLbClientTest {
     assertThat(rlsServerImpl.routeLookupReason).isEqualTo(
         io.grpc.lookup.v1.RouteLookupRequest.Reason.REASON_STALE);
     assertThat(rlsServerImpl.routeLookupStaleHeaderData).isEqualTo("stale-header-v1");
+  }
+
+  @Test
+  public void failedStaleRefresh_keepsRouteAndRetriesWithStaleHeader() throws Exception {
+    checkStaleRefreshBackoff(false);
+  }
+
+  @Test
+  public void throttledStaleRefresh_keepsRouteAndRetriesWithStaleHeader() throws Exception {
+    checkStaleRefreshBackoff(true);
+  }
+
+  private void checkStaleRefreshBackoff(boolean throttle) throws Exception {
+    setUpRlsLbClient();
+    RlsProtoData.RouteLookupRequestKey key = RlsProtoData.RouteLookupRequestKey.create(
+        ImmutableMap.of("server", "bigtable.googleapis.com", "service-key", "foo",
+            "method-key", "bar"));
+    rlsServerImpl.setLookupTable(
+        ImmutableMap.of(key, RouteLookupResponse.create(ImmutableList.of("target"), "header")));
+    assertThat(getInSyncContext(key).isPending()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    ChildPolicyWrapper child = getInSyncContext(key).getChildPolicyWrapper("target");
+
+    fakeClock.forwardTime(ROUTE_LOOKUP_CONFIG.staleAgeInNanos(), TimeUnit.NANOSECONDS);
+    long backoffMillis = 100;
+    fakeBackoffProvider.nextPolicy = createBackoffPolicy(backoffMillis, TimeUnit.MILLISECONDS);
+    if (throttle) {
+      fakeThrottler.nextResult = true;
+    } else {
+      rlsServerImpl.setLookupTable(ImmutableMap.of());
+    }
+    assertThat(getInSyncContext(key).hasData()).isTrue();
+    if (!throttle) {
+      fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    }
+
+    fakeThrottler.nextResult = false;
+    rlsServerImpl.routeLookupReason = null;
+    rlsServerImpl.routeLookupStaleHeaderData = null;
+    rlsServerImpl.setLookupTable(
+        ImmutableMap.of(key, RouteLookupResponse.create(ImmutableList.of("target"), "new-header")));
+    CachedRouteLookupResponse response = getInSyncContext(key);
+    assertThat(response.hasData()).isTrue();
+    assertThat(response.getHeaderData()).isEqualTo("header");
+    assertThat(response.getChildPolicyWrapper("target")).isSameInstanceAs(child);
+    verifyNoInteractions(evictionListener);
+    fakeClock.forwardTime(backoffMillis - 1, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.routeLookupReason).isNull();
+
+    fakeClock.forwardTime(1, TimeUnit.MILLISECONDS);
+    assertThat(getInSyncContext(key).getHeaderData()).isEqualTo("header");
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.routeLookupReason).isEqualTo(
+        io.grpc.lookup.v1.RouteLookupRequest.Reason.REASON_STALE);
+    assertThat(rlsServerImpl.routeLookupStaleHeaderData).isEqualTo("header");
+    assertThat(getInSyncContext(key).getHeaderData()).isEqualTo("new-header");
+  }
+
+  @Test
+  public void repeatedRefreshFailures_reuseBackoffAndStopServingExpiredRoute() throws Exception {
+    setUpRlsLbClient();
+    RlsProtoData.RouteLookupRequestKey key = RlsProtoData.RouteLookupRequestKey.create(
+        ImmutableMap.of("server", "bigtable.googleapis.com", "service-key", "foo",
+            "method-key", "bar"));
+    rlsServerImpl.setLookupTable(
+        ImmutableMap.of(key, RouteLookupResponse.create(ImmutableList.of("target"), "header")));
+    assertThat(getInSyncContext(key).isPending()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    fakeClock.forwardTime(ROUTE_LOOKUP_CONFIG.maxAgeInNanos() - TimeUnit.MILLISECONDS.toNanos(150),
+        TimeUnit.NANOSECONDS);
+
+    BackoffPolicy policy = mock(BackoffPolicy.class);
+    when(policy.nextBackoffNanos())
+        .thenReturn(TimeUnit.MILLISECONDS.toNanos(100), TimeUnit.MILLISECONDS.toNanos(200));
+    fakeBackoffProvider.nextPolicy = policy;
+    rlsServerImpl.setLookupTable(ImmutableMap.of());
+    assertThat(getInSyncContext(key).getHeaderData()).isEqualTo("header");
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    fakeClock.forwardTime(100, TimeUnit.MILLISECONDS);
+    // The retry reuses the policy from the previous failure.
+    fakeBackoffProvider.nextPolicy = createBackoffPolicy(10, TimeUnit.MILLISECONDS);
+    assertThat(getInSyncContext(key).getHeaderData()).isEqualTo("header");
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    verify(policy, times(2)).nextBackoffNanos();
+
+    fakeClock.forwardTime(29, TimeUnit.MILLISECONDS);
+    assertThat(getInSyncContext(key).hasData()).isTrue();
+    fakeClock.forwardTime(1, TimeUnit.MILLISECONDS);
+    // Reaching max_age makes the route unusable, but does not clear the active backoff.
+    CachedRouteLookupResponse response = getInSyncContext(key);
+    assertThat(response.hasError()).isTrue();
+    assertThat(response.getHeaderData()).isNull();
+    verifyNoInteractions(evictionListener);
+
+    fakeClock.forwardTime(170, TimeUnit.MILLISECONDS);
+    assertThat(getInSyncContext(key).isPending()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.routeLookupReason).isEqualTo(
+        io.grpc.lookup.v1.RouteLookupRequest.Reason.REASON_MISS);
+    assertThat(rlsServerImpl.routeLookupStaleHeaderData).isEmpty();
   }
 
   @Test
