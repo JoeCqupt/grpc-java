@@ -231,10 +231,9 @@ final class CachingRlsLbClient {
           synchronized (lock) {
             boolean anyBackoffsCanceled = false;
             for (CacheEntry value : linkedHashLruCache.values()) {
-              if (value instanceof BackoffCacheEntry) {
-                if (((BackoffCacheEntry) value).scheduledFuture.cancel(false)) {
-                  anyBackoffsCanceled = true;
-                }
+              BackoffCacheEntry backoff = getBackoff(value);
+              if (backoff != null && backoff.scheduledFuture.cancel(false)) {
+                anyBackoffsCanceled = true;
               }
             }
             if (anyBackoffsCanceled) {
@@ -376,30 +375,36 @@ final class CachingRlsLbClient {
   @CheckReturnValue
   final CachedRouteLookupResponse get(final RouteLookupRequestKey routeLookupRequestKey) {
     synchronized (lock) {
-      final CacheEntry cacheEntry;
-      cacheEntry = linkedHashLruCache.read(routeLookupRequestKey);
-      if (cacheEntry == null
-          || (cacheEntry instanceof BackoffCacheEntry
-          && !((BackoffCacheEntry) cacheEntry).isInBackoffPeriod())) {
-        PendingCacheEntry pendingEntry = pendingCallCache.get(routeLookupRequestKey);
-        if (pendingEntry != null) {
-          return CachedRouteLookupResponse.pendingResponse(pendingEntry);
-        }
-        return asyncRlsCall(routeLookupRequestKey, cacheEntry instanceof BackoffCacheEntry
-            ? ((BackoffCacheEntry) cacheEntry).backoffPolicy : null,
-            RouteLookupRequest.Reason.REASON_MISS, /* staleHeaderData= */ null);
-      }
-
+      CacheEntry cacheEntry = linkedHashLruCache.read(routeLookupRequestKey);
       if (cacheEntry instanceof DataCacheEntry) {
-        // cache hit, initiate async-refresh if entry is staled
-        DataCacheEntry dataEntry = ((DataCacheEntry) cacheEntry);
-        if (dataEntry.isStaled(ticker.read())) {
-          dataEntry.maybeRefresh();
+        DataCacheEntry dataEntry = (DataCacheEntry) cacheEntry;
+        long now = ticker.read();
+        if (!dataEntry.isDataExpired(now)) {
+          if (dataEntry.isStaled(now)) {
+            dataEntry.maybeRefresh();
+          }
+          return CachedRouteLookupResponse.dataEntry(dataEntry);
         }
-        return CachedRouteLookupResponse.dataEntry((DataCacheEntry) cacheEntry);
       }
-      return CachedRouteLookupResponse.backoffEntry((BackoffCacheEntry) cacheEntry);
+      BackoffCacheEntry backoff = getBackoff(cacheEntry);
+      if (backoff != null && backoff.isInBackoffPeriod()) {
+        return CachedRouteLookupResponse.backoffEntry(backoff);
+      }
+      PendingCacheEntry pendingEntry = pendingCallCache.get(routeLookupRequestKey);
+      if (pendingEntry != null) {
+        return CachedRouteLookupResponse.pendingResponse(pendingEntry);
+      }
+      return asyncRlsCall(routeLookupRequestKey, backoff == null ? null : backoff.backoffPolicy,
+          RouteLookupRequest.Reason.REASON_MISS, /* staleHeaderData= */ null);
     }
+  }
+
+  @Nullable
+  private static BackoffCacheEntry getBackoff(@Nullable CacheEntry entry) {
+    if (entry instanceof DataCacheEntry) {
+      return ((DataCacheEntry) entry).refreshBackoff;
+    }
+    return (BackoffCacheEntry) entry;
   }
 
   /** Performs any pending maintenance operations needed by the cache. */
@@ -486,7 +491,21 @@ final class CachingRlsLbClient {
     // Lock is held, so the task can't execute before the assignment
     entry.scheduledFuture = scheduledExecutorService.schedule(
         () -> refreshBackoffEntry(entry), delayNanos, TimeUnit.NANOSECONDS);
-    linkedHashLruCache.cacheAndClean(routeLookupRequestKey, entry);
+    CacheEntry existing = linkedHashLruCache.read(routeLookupRequestKey);
+    if (existing instanceof DataCacheEntry) {
+      // A refresh can back off without evicting the previous response.
+      DataCacheEntry dataEntry = (DataCacheEntry) existing;
+      if (dataEntry.refreshBackoff != null) {
+        dataEntry.refreshBackoff.cleanup();
+      }
+      dataEntry.refreshBackoff = entry;
+      linkedHashLruCache.updateEntrySize(routeLookupRequestKey);
+      if (linkedHashLruCache.fitToLimit()) {
+        helper.triggerPendingRpcProcessing();
+      }
+    } else {
+      linkedHashLruCache.cacheAndClean(routeLookupRequestKey, entry);
+    }
     return entry;
   }
 
@@ -679,6 +698,8 @@ final class CachingRlsLbClient {
     private final long expireTime;
     private final long staleTime;
     private final List<ChildPolicyWrapper> childPolicyWrappers;
+    @Nullable
+    private BackoffCacheEntry refreshBackoff;
 
     // GuardedBy CachingRlsLbClient.lock
     DataCacheEntry(RouteLookupRequestKey routeLookupRequestKey,
@@ -711,13 +732,14 @@ final class CachingRlsLbClient {
      */
     void maybeRefresh() {
       synchronized (lock) { // Lock is already held, but ErrorProne can't tell
-        if (pendingCallCache.containsKey(routeLookupRequestKey)) {
-          // pending already requested
+        if (pendingCallCache.containsKey(routeLookupRequestKey)
+            || (refreshBackoff != null && refreshBackoff.isInBackoffPeriod())) {
           return;
         }
         logger.log(ChannelLogLevel.DEBUG,
             "[RLS Entry {0}] Cache entry is stale, refreshing", routeLookupRequestKey);
-        asyncRlsCall(routeLookupRequestKey, /* backoffPolicy= */ null,
+        asyncRlsCall(routeLookupRequestKey,
+            refreshBackoff == null ? null : refreshBackoff.backoffPolicy,
             RouteLookupRequest.Reason.REASON_STALE, getHeaderData());
       }
     }
@@ -759,11 +781,16 @@ final class CachingRlsLbClient {
         targetSize += calcStringSize(target);
       }
       return targetSize + calcStringSize(response.getHeaderData()) + OBJ_OVERHEAD_B // response size
-          + Long.SIZE * 2 + OBJ_OVERHEAD_B; // Other fields
+          + Long.SIZE * 2 + OBJ_OVERHEAD_B // Other fields
+          + (refreshBackoff == null ? 0 : refreshBackoff.getSizeBytes());
     }
 
     @Override
     boolean isExpired(long now) {
+      return isDataExpired(now) && (refreshBackoff == null || refreshBackoff.isExpired(now));
+    }
+
+    boolean isDataExpired(long now) {
       return expireTime - now <= 0;
     }
 
@@ -779,6 +806,9 @@ final class CachingRlsLbClient {
     @Override
     void cleanup() {
       synchronized (lock) {
+        if (refreshBackoff != null) {
+          refreshBackoff.cleanup();
+        }
         for (ChildPolicyWrapper policyWrapper : childPolicyWrappers) {
           refCountedChildPolicyWrapperFactory.release(policyWrapper);
         }
